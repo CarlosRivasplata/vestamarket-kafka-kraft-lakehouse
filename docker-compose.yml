@@ -1,0 +1,411 @@
+# ============================================================
+# Proyecto: vestamarket-kafka-kraft-lakehouse
+# Descripción:
+#   Plataforma Big Data local 100% dockerizada para VestaMarket S.A.
+#   Incluye Kafka en modo KRaft, creación automática de topics,
+#   productor de ventas, consumidores, monitor de lag, Kafka UI y Jupyter.
+# ============================================================
+
+services:
+
+  # ==========================================================
+  # Servicio principal de Apache Kafka en modo KRaft
+  # ==========================================================
+  kafka-kraft:
+    # Imagen oficial de Confluent Kafka.
+    # No usamos ZooKeeper porque el caso pide Kafka KRaft.
+    image: confluentinc/cp-kafka:7.5.0
+
+    # Nombre fijo del contenedor para facilitar logs y comandos docker exec.
+    container_name: vestamarket-kafka-kraft
+
+    # Hostname interno dentro de la red Docker.
+    # Otros contenedores se conectarán usando kafka-kraft:29092.
+    hostname: kafka-kraft
+
+    # Exponemos el puerto 9092 hacia la máquina local.
+    # Esto permite conectarse desde herramientas externas si hiciera falta.
+    ports:
+      - "9092:9092"
+
+    environment:
+      # Identificador único del nodo Kafka.
+      # Como es un laboratorio local, usamos un único broker/controlador.
+      KAFKA_NODE_ID: 1
+
+      # Kafka trabaja como broker y controller en el mismo nodo.
+      # Esto activa el modo KRaft sin ZooKeeper.
+      KAFKA_PROCESS_ROLES: 'broker,controller'
+
+      # Define el quorum del controlador KRaft.
+      # En este caso solo hay un nodo: 1@kafka-kraft:29093.
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@kafka-kraft:29093'
+
+      # Listeners internos y externos.
+      # PLAINTEXT: comunicación interna Docker.
+      # CONTROLLER: comunicación del controlador KRaft.
+      # EXTERNAL: acceso desde tu Mac mediante localhost:9092.
+      KAFKA_LISTENERS: 'PLAINTEXT://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093,EXTERNAL://0.0.0.0:9092'
+
+      # Direcciones anunciadas por Kafka.
+      # Dentro de Docker se usa kafka-kraft:29092.
+      # Desde tu máquina local se usa localhost:9092.
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://kafka-kraft:29092,EXTERNAL://localhost:9092'
+
+      # Mapa de protocolos para cada listener.
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT'
+
+      # Listener reservado para el controlador KRaft.
+      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
+
+      # Listener usado para comunicación interna entre brokers.
+      KAFKA_INTER_BROKER_LISTENER_NAME: 'PLAINTEXT'
+
+      # Factor de replicación para offsets.
+      # En local usamos 1 porque solo existe un broker.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+      # Configuración del log de transacciones.
+      # Necesaria para que Kafka funcione correctamente en un broker único.
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+
+      # Reduce el tiempo de espera inicial de los grupos de consumo.
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+      # Desactivamos la autocreación de topics.
+      # Así garantizamos que los topics se creen con las particiones exigidas.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+
+      # Directorio de datos de Kafka.
+      # Importante: debe coincidir con el volumen kafka-data.
+      KAFKA_LOG_DIRS: '/var/lib/kafka/data'
+
+      # ID del clúster KRaft.
+      # Debe permanecer estable mientras se conserva el volumen.
+      CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qk'
+
+    volumes:
+      # Volumen persistente para datos, metadatos KRaft, logs y offsets.
+      # Esto evita el error de permisos que aparecía con /tmp/kraft-combined-logs.
+      - kafka-data:/var/lib/kafka/data
+
+    healthcheck:
+      # Healthcheck simple y robusto.
+      # Verifica que Kafka esté escuchando en el puerto 9092 dentro del contenedor.
+      test: ["CMD-SHELL", "nc -z localhost 9092 || exit 1"]
+
+      # Cada cuánto Docker comprueba el estado.
+      interval: 10s
+
+      # Tiempo máximo para cada intento.
+      timeout: 5s
+
+      # Número de intentos antes de marcar el contenedor como unhealthy.
+      retries: 30
+
+      # Tiempo inicial de gracia para que Kafka KRaft termine de arrancar.
+      start_period: 120s
+
+    networks:
+      # Red interna del proyecto.
+      - vestamarket-net
+
+
+  # ==========================================================
+  # Servicio de inicialización de topics Kafka
+  # ==========================================================
+  topic-init:
+    # Usamos la misma imagen de Kafka porque contiene kafka-topics.
+    image: confluentinc/cp-kafka:7.5.0
+
+    # Nombre fijo del contenedor de inicialización.
+    container_name: vestamarket-topic-init
+
+    depends_on:
+      # Este servicio solo se ejecuta cuando Kafka ya está healthy.
+      kafka-kraft:
+        condition: service_healthy
+
+    environment:
+      # Dirección correcta dentro de la red Docker.
+      # Ojo: aquí NO se usa localhost:9092 porque este contenedor no es Kafka.
+      BOOTSTRAP_SERVERS: kafka-kraft:29092
+
+    volumes:
+      # Montamos la carpeta scripts dentro del contenedor.
+      # Así Docker Compose ejecuta scripts/create_topics.sh.
+      - ./scripts:/scripts
+
+    # Ejecuta el script externo encargado de crear los topics.
+    # Este contenedor debe terminar con exit code 0.
+    command: ["bash", "/scripts/create_topics.sh"]
+
+    networks:
+      - vestamarket-net
+
+
+  # ==========================================================
+  # Productor de ventas TPV
+  # ==========================================================
+  producer-ventas:
+    # Construye la imagen Python usando el Dockerfile del proyecto.
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: vestamarket-producer-ventas
+
+    depends_on:
+      # El productor arranca solo cuando los topics ya fueron creados.
+      topic-init:
+        condition: service_completed_successfully
+
+    environment:
+      # Kafka interno desde Docker.
+      BOOTSTRAP_SERVERS: kafka-kraft:29092
+
+      # Topic principal de ventas solicitado en el caso.
+      VENTAS_TOPIC: ventas-tpv
+
+      # Tiempo entre eventos simulados.
+      PRODUCER_SLEEP_MS: 350
+
+      # 0 significa ejecución continua.
+      PRODUCER_MAX_EVENTS: 0
+
+      # Modo normal. Para estrés se puede cambiar a true.
+      PRODUCER_HIGH_INTENSITY: "false"
+
+    # Ejecuta el módulo Python del productor.
+    command: ["python", "-m", "src.vestamarket.producer_ventas"]
+
+    volumes:
+      # Carpeta de datos compartida con el host.
+      - ./data:/app/data
+
+      # Carpeta de logs compartida con el host.
+      - ./logs:/app/logs
+
+    # Reinicia si falla, salvo que el usuario lo detenga manualmente.
+    restart: unless-stopped
+
+    networks:
+      - vestamarket-net
+
+
+  # ==========================================================
+  # Consumidor principal de inventario y auditoría
+  # ==========================================================
+  consumer-inventario:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: vestamarket-consumer-inventario
+
+    depends_on:
+      # El consumidor arranca después de crear los topics.
+      topic-init:
+        condition: service_completed_successfully
+
+    environment:
+      # Broker Kafka interno.
+      BOOTSTRAP_SERVERS: kafka-kraft:29092
+
+      # Topic desde donde consume ventas.
+      VENTAS_TOPIC: ventas-tpv
+
+      # Topic donde puede publicar alertas de inventario.
+      ALERTAS_TOPIC: alertas-inventario
+
+      # Grupo de consumo exigido por el caso práctico.
+      CONSUMER_GROUP_ID: grupo-inventario-vestamarket
+
+      # Umbral de stock para generar alertas.
+      STOCK_ALERT_THRESHOLD: 12
+
+      # Simula tiempo de procesamiento para observar Consumer Lag.
+      CONSUMER_PROCESSING_DELAY_MS: 150
+
+    # Ejecuta el consumidor Python.
+    command: ["python", "-m", "src.vestamarket.consumer_inventario"]
+
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+
+    restart: unless-stopped
+
+    networks:
+      - vestamarket-net
+
+
+  # ==========================================================
+  # Consumidor de alertas de inventario
+  # ==========================================================
+  consumer-alertas-inventario:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: vestamarket-consumer-alertas
+
+    depends_on:
+      topic-init:
+        condition: service_completed_successfully
+
+    environment:
+      # Broker Kafka interno.
+      BOOTSTRAP_SERVERS: kafka-kraft:29092
+
+      # Topic de alertas.
+      ALERTAS_TOPIC: alertas-inventario
+
+      # Grupo de consumo independiente para alertas.
+      ALERTAS_GROUP_ID: grupo-alertas-vestamarket
+
+    # Ejecuta el consumidor de alertas.
+    command: ["python", "-m", "src.vestamarket.consumer_alertas_inventario"]
+
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+
+    restart: unless-stopped
+
+    networks:
+      - vestamarket-net
+
+
+  # ==========================================================
+  # Monitor de Consumer Lag
+  # ==========================================================
+  lag-monitor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: vestamarket-lag-monitor
+
+    depends_on:
+      topic-init:
+        condition: service_completed_successfully
+
+    environment:
+      # Broker Kafka interno.
+      BOOTSTRAP_SERVERS: kafka-kraft:29092
+
+      # Grupo que se monitoriza.
+      CONSUMER_GROUP_ID: grupo-inventario-vestamarket
+
+      # Topic de ventas sobre el cual se mide el retraso.
+      VENTAS_TOPIC: ventas-tpv
+
+      # Intervalo de monitoreo en segundos.
+      LAG_MONITOR_INTERVAL_SECONDS: 10
+
+    # Ejecuta el monitor de lag.
+    command: ["python", "-m", "src.vestamarket.lag_monitor"]
+
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+
+    restart: unless-stopped
+
+    networks:
+      - vestamarket-net
+
+
+  # ==========================================================
+  # JupyterLab para notebook KDD y dashboard
+  # ==========================================================
+  jupyter-kdd:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: vestamarket-jupyter-kdd
+
+    depends_on:
+      topic-init:
+        condition: service_completed_successfully
+
+    environment:
+      # Permite que el notebook se conecte a Kafka si se requiere.
+      BOOTSTRAP_SERVERS: kafka-kraft:29092
+
+      # Token de acceso a JupyterLab.
+      JUPYTER_TOKEN: vestamarket
+
+    # Arranca JupyterLab dentro del contenedor.
+    command:
+      [
+        "jupyter",
+        "lab",
+        "--ip=0.0.0.0",
+        "--port=8888",
+        "--no-browser",
+        "--allow-root",
+        "--NotebookApp.token=vestamarket"
+      ]
+
+    ports:
+      # Jupyter disponible en http://localhost:8888
+      - "8888:8888"
+
+    volumes:
+      # Monta todo el proyecto para trabajar notebooks, docs y datos.
+      - ./:/app
+
+    networks:
+      - vestamarket-net
+
+
+  # ==========================================================
+  # Kafka UI para inspeccionar topics, mensajes y consumer groups
+  # ==========================================================
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+
+    container_name: vestamarket-kafka-ui
+
+    depends_on:
+      # Kafka UI arranca cuando Kafka está healthy.
+      kafka-kraft:
+        condition: service_healthy
+
+    ports:
+      # Interfaz web disponible en http://localhost:8085
+      - "8085:8080"
+
+    environment:
+      # Nombre visual del clúster dentro de Kafka UI.
+      KAFKA_CLUSTERS_0_NAME: vestamarket-kraft-local
+
+      # Broker interno Docker.
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-kraft:29092
+
+      # Permite configuración dinámica en la UI.
+      DYNAMIC_CONFIG_ENABLED: 'true'
+
+    networks:
+      - vestamarket-net
+
+
+# ============================================================
+# Volúmenes persistentes
+# ============================================================
+volumes:
+  # Volumen de Kafka para datos, offsets y metadatos KRaft.
+  kafka-data:
+
+
+# ============================================================
+# Red interna del proyecto
+# ============================================================
+networks:
+  # Red bridge para que todos los servicios se comuniquen por nombre.
+  vestamarket-net:
+    driver: bridge

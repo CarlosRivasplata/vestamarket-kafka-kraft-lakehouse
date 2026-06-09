@@ -1,0 +1,26 @@
+flowchart LR
+    subgraph Docker_Compose[Docker Compose - VestaMarket Local Lab]
+        P[producer-ventas<br/>Python + confluent-kafka]
+        K[(kafka-kraft<br/>Apache Kafka KRaft)]
+        TI[topic-init]
+        C[consumer-inventario<br/>commit manual]
+        CA[consumer-alertas-inventario]
+        LM[lag-monitor]
+        UI[Kafka UI]
+        J[Jupyter KDD]
+    end
+
+    P -->|ventas JSON<br/>key=id_tienda| K
+    TI --> K
+    K -->|ventas-tpv| C
+    C -->|alertas derivadas| K
+    K -->|alertas-inventario| CA
+    LM --> K
+    UI --> K
+
+    C --> B[(data/bronze<br/>jsonl inmutable)]
+    C --> S[(data/silver<br/>csv limpio)]
+    C --> G[(data/gold<br/>KPIs)]
+    J --> B
+    J --> S
+    J --> G
